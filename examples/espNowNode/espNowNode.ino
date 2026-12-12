@@ -15,7 +15,17 @@ static unsigned long lastSendMs = 0;
 void setup() {
   Serial.begin(115200);
   delay(500);
+
+  // Optional: enable application-layer AES-128-GCM encryption (must match Pi --psk)
+  // node.setPskPassphrase("my-secret-psk");
+
+  // Channel options (pick one):
+  // 1) Fixed channel (e.g., 1 or your home AP channel):
   node.begin(1);
+  // 2) Follow home AP SSID without associating:
+  // node.beginFollowAP("MyHomeSSID", /*fallbackChannel=*/1);
+  // 3) Scan channels 1..13 until the Pi is heard:
+  // node.beginScanForPi(/*dwellMs=*/350, /*fallbackChannel=*/1);
 }
 
 void loop() {

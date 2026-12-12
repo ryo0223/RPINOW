@@ -31,12 +31,19 @@ Self-test (no hardware, no root):
 
 
 import argparse
+import errno
+import hashlib
 import os
 import select
 import socket
 import struct
 import sys
 import time
+
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _CryptoAESGCM
+except ImportError:
+    _CryptoAESGCM = None
 
 # --- ESP-NOW constants (same as espnow_pi.py) ---
 ESP_NOW_OUI = b"\x18\xfe\x34"
@@ -208,6 +215,263 @@ IFTYPE_P2P_DEVICE = 10
 FREQ_CH1 = 2412
 ACTION_FRAME_TYPE = 0x00D0  # mgmt, subtype 13
 
+# --- Channel / frequency helpers (2.4 GHz + 5 GHz diagnostics) ---
+
+def channelToFreq(channel):
+    """Convert 2.4 GHz Wi-Fi channel (1..14) to center frequency in MHz."""
+    ch = int(channel)
+    if 1 <= ch <= 13:
+        return 2407 + 5 * ch
+    if ch == 14:
+        return 2484
+    raise ValueError("2.4 GHz channel must be 1..14, got %r" % (channel,))
+
+
+def freqToChannel(freq):
+    """Convert center frequency in MHz to Wi-Fi channel, or None."""
+    if 2412 <= freq <= 2472 and (freq - 2407) % 5 == 0:
+        return (freq - 2407) // 5
+    if freq == 2484:
+        return 14
+    if 5005 <= freq <= 5895 and (freq - 5000) % 5 == 0:
+        return (freq - 5000) // 5
+    return None
+
+
+def is24GhzFreq(freq):
+    return 2412 <= freq <= 2484
+
+
+# --- Pure-Python AES-128-GCM (stdlib fallback) & application-layer crypto ---
+# Note: NOT wire-compatible with Espressif PMK/LMK CCMP encryption (which
+# requires hardware/firmware key tables unavailable on stock BCM43438 and
+# does not encrypt broadcast frames). This provides opt-in AES-128-GCM
+# confidentiality, integrity, and replay protection at the payload layer.
+
+_AES_SBOX = (
+    0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
+    0xCA, 0x82, 0xC9, 0x7D, 0xFA, 0x59, 0x47, 0xF0, 0xAD, 0xD4, 0xA2, 0xAF, 0x9C, 0xA4, 0x72, 0xC0,
+    0xB7, 0xFD, 0x93, 0x26, 0x36, 0x3F, 0xF7, 0xCC, 0x34, 0xA5, 0xE5, 0xF1, 0x71, 0xD8, 0x31, 0x15,
+    0x04, 0xC7, 0x23, 0xC3, 0x18, 0x96, 0x05, 0x9A, 0x07, 0x12, 0x80, 0xE2, 0xEB, 0x27, 0xB2, 0x75,
+    0x09, 0x83, 0x2C, 0x1A, 0x1B, 0x6E, 0x5A, 0xA0, 0x52, 0x3B, 0xD6, 0xB3, 0x29, 0xE3, 0x2F, 0x84,
+    0x53, 0xD1, 0x00, 0xED, 0x20, 0xFC, 0xB1, 0x5B, 0x6A, 0xCB, 0xBE, 0x39, 0x4A, 0x4C, 0x58, 0xCF,
+    0xD0, 0xEF, 0xAA, 0xFB, 0x43, 0x4D, 0x33, 0x85, 0x45, 0xF9, 0x02, 0x7F, 0x50, 0x3C, 0x9F, 0xA8,
+    0x51, 0xA3, 0x40, 0x8F, 0x92, 0x9D, 0x38, 0xF5, 0xBC, 0xB6, 0xDA, 0x21, 0x10, 0xFF, 0xF3, 0xD2,
+    0xCD, 0x0C, 0x13, 0xEC, 0x5F, 0x97, 0x44, 0x17, 0xC4, 0xA7, 0x7E, 0x3D, 0x64, 0x5D, 0x19, 0x73,
+    0x60, 0x81, 0x4F, 0xDC, 0x22, 0x2A, 0x90, 0x88, 0x46, 0xEE, 0xB8, 0x14, 0xDE, 0x5E, 0x0B, 0xDB,
+    0xE0, 0x32, 0x3A, 0x0A, 0x49, 0x06, 0x24, 0x5C, 0xC2, 0xD3, 0xAC, 0x62, 0x91, 0x95, 0xE4, 0x79,
+    0xE7, 0xC8, 0x37, 0x6D, 0x8D, 0xD5, 0x4E, 0xA9, 0x6C, 0x56, 0xF4, 0xEA, 0x65, 0x7A, 0xAE, 0x08,
+    0xBA, 0x78, 0x25, 0x2E, 0x1C, 0xA6, 0xB4, 0xC6, 0xE8, 0xDD, 0x74, 0x1F, 0x4B, 0xBD, 0x8B, 0x8A,
+    0x70, 0x3E, 0xB5, 0x66, 0x48, 0x03, 0xF6, 0x0E, 0x61, 0x35, 0x57, 0xB9, 0x86, 0xC1, 0x1D, 0x9E,
+    0xE1, 0xF8, 0x98, 0x11, 0x69, 0xD9, 0x8E, 0x94, 0x9B, 0x1E, 0x87, 0xE9, 0xCE, 0x55, 0x28, 0xDF,
+    0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
+)
+_AES_RCON = (0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36)
+
+
+def _xtime(a):
+    return ((a << 1) ^ 0x1B) & 0xFF if (a & 0x80) else (a << 1)
+
+
+def _aes128_expand_key(key):
+    w = [list(key[4 * i:4 * i + 4]) for i in range(4)]
+    for i in range(4, 44):
+        temp = list(w[i - 1])
+        if i % 4 == 0:
+            temp = [_AES_SBOX[temp[1]] ^ _AES_RCON[i // 4 - 1],
+                    _AES_SBOX[temp[2]], _AES_SBOX[temp[3]], _AES_SBOX[temp[0]]]
+        w.append([w[i - 4][j] ^ temp[j] for j in range(4)])
+    return [bytes(b for col in w[4 * r:4 * r + 4] for b in col) for r in range(11)]
+
+
+def _aes128_encrypt_block(rk, block):
+    s = list(block)
+    for i in range(16):
+        s[i] ^= rk[0][i]
+    for r in range(1, 11):
+        s = [_AES_SBOX[b] for b in s]
+        s = [
+            s[0], s[5], s[10], s[15],
+            s[4], s[9], s[14], s[3],
+            s[8], s[13], s[2], s[7],
+            s[12], s[1], s[6], s[11],
+        ]
+        if r < 10:
+            for c in range(0, 16, 4):
+                a0, a1, a2, a3 = s[c], s[c + 1], s[c + 2], s[c + 3]
+                t = a0 ^ a1 ^ a2 ^ a3
+                s[c] ^= t ^ _xtime(a0 ^ a1)
+                s[c + 1] ^= t ^ _xtime(a1 ^ a2)
+                s[c + 2] ^= t ^ _xtime(a2 ^ a3)
+                s[c + 3] ^= t ^ _xtime(a3 ^ a0)
+        k = rk[r]
+        for i in range(16):
+            s[i] ^= k[i]
+    return bytes(s)
+
+
+def _gf128_mul(x, y):
+    z = 0
+    v = y
+    for i in range(128):
+        if (x >> (127 - i)) & 1:
+            z ^= v
+        lsb = v & 1
+        v >>= 1
+        if lsb:
+            v ^= 0xE1000000000000000000000000000000
+    return z
+
+
+def _ghash(h_int, aad, ct):
+    y = 0
+    for buf in (aad, ct):
+        for i in range(0, len(buf), 16):
+            blk = buf[i:i + 16]
+            if len(blk) < 16:
+                blk = blk + b"\x00" * (16 - len(blk))
+            y = _gf128_mul(y ^ int.from_bytes(blk, "big"), h_int)
+    len_blk = struct.pack(">QQ", len(aad) * 8, len(ct) * 8)
+    y = _gf128_mul(y ^ int.from_bytes(len_blk, "big"), h_int)
+    return y.to_bytes(16, "big")
+
+
+def _gctr(rk, icb, data):
+    out = bytearray()
+    prefix = icb[:12]
+    c32 = int.from_bytes(icb[12:], "big")
+    for i in range(0, len(data), 16):
+        blk = data[i:i + 16]
+        cb = prefix + struct.pack(">I", c32 & 0xFFFFFFFF)
+        ks = _aes128_encrypt_block(rk, cb)
+        out.extend(a ^ b for a, b in zip(blk, ks))
+        c32 += 1
+    return bytes(out)
+
+
+def _pure_aes128_gcm_encrypt(key, nonce, plaintext, aad):
+    rk = _aes128_expand_key(key)
+    h_int = int.from_bytes(_aes128_encrypt_block(rk, b"\x00" * 16), "big")
+    j0 = nonce + b"\x00\x00\x00\x01"
+    s0 = _aes128_encrypt_block(rk, j0)
+    icb = nonce + b"\x00\x00\x00\x02"
+    ct = _gctr(rk, icb, plaintext)
+    gh = _ghash(h_int, aad, ct)
+    tag = bytes(a ^ b for a, b in zip(s0, gh))
+    return ct + tag
+
+
+def _pure_aes128_gcm_decrypt(key, nonce, ct_and_tag, aad):
+    if len(ct_and_tag) < 16:
+        return None
+    ct, tag = ct_and_tag[:-16], ct_and_tag[-16:]
+    rk = _aes128_expand_key(key)
+    h_int = int.from_bytes(_aes128_encrypt_block(rk, b"\x00" * 16), "big")
+    j0 = nonce + b"\x00\x00\x00\x01"
+    s0 = _aes128_encrypt_block(rk, j0)
+    gh = _ghash(h_int, aad, ct)
+    expected = bytes(a ^ b for a, b in zip(s0, gh))
+    diff = 0
+    for a, b in zip(tag, expected):
+        diff |= a ^ b
+    if diff != 0:
+        return None
+    icb = nonce + b"\x00\x00\x00\x02"
+    return _gctr(rk, icb, ct)
+
+
+CRYPTO_MAGIC = 0xE1
+CRYPTO_VERSION = 0x01
+CRYPTO_HDR_LEN = 10  # magic(1) + ver(1) + boot_id(4) + counter(4)
+CRYPTO_TAG_LEN = 16
+CRYPTO_OVERHEAD = CRYPTO_HDR_LEN + CRYPTO_TAG_LEN  # 26 bytes
+
+
+def parsePsk(psk):
+    """Normalize a PSK (16-byte bytes, 32-hex-char string, or passphrase)
+    into a 16-byte AES-128 key."""
+    if isinstance(psk, (bytes, bytearray)):
+        if len(psk) != 16:
+            raise ValueError("PSK bytes must be 16 bytes, got %d" % len(psk))
+        return bytes(psk)
+    if isinstance(psk, str):
+        s = psk.strip()
+        if s.startswith("hex:"):
+            s = s[4:]
+            raw = bytes.fromhex(s)
+            if len(raw) != 16:
+                raise ValueError("hex PSK must decode to 16 bytes")
+            return raw
+        if len(s) == 32 and all(c in "0123456789abcdefABCDEF" for c in s):
+            return bytes.fromhex(s)
+        if not s:
+            raise ValueError("PSK passphrase cannot be empty")
+        return hashlib.sha256(s.encode("utf-8")).digest()[:16]
+    raise TypeError("PSK must be bytes or str")
+
+
+class AppCrypto:
+    """Opt-in application-layer AES-128-GCM envelope with replay window."""
+
+    def __init__(self, psk, boot_id=None):
+        self.key = parsePsk(psk)
+        self.boot_id = (struct.unpack(">I", os.urandom(4))[0]
+                        if boot_id is None else (boot_id & 0xFFFFFFFF))
+        self.counter = 0
+        self._replay = {}  # src_mac -> (boot_id, max_ctr, bitmap64)
+        self._aead = _CryptoAESGCM(self.key) if _CryptoAESGCM else None
+
+    def seal(self, src_mac, plaintext):
+        self.counter = (self.counter + 1) & 0xFFFFFFFF
+        if self.counter == 0:
+            self.boot_id = struct.unpack(">I", os.urandom(4))[0]
+            self.counter = 1
+        hdr = struct.pack(">BBII", CRYPTO_MAGIC, CRYPTO_VERSION,
+                          self.boot_id, self.counter)
+        nonce = src_mac[2:6] + struct.pack(">II", self.boot_id, self.counter)
+        aad = src_mac + hdr
+        if self._aead is not None:
+            ct_tag = self._aead.encrypt(nonce, plaintext, aad)
+        else:
+            ct_tag = _pure_aes128_gcm_encrypt(self.key, nonce, plaintext, aad)
+        return hdr + ct_tag
+
+    def open(self, src_mac, frame_payload):
+        if len(frame_payload) < CRYPTO_OVERHEAD:
+            return None
+        magic, ver, boot_id, ctr = struct.unpack_from(">BBII", frame_payload, 0)
+        if magic != CRYPTO_MAGIC or ver != CRYPTO_VERSION or ctr == 0:
+            return None
+        hdr = frame_payload[:CRYPTO_HDR_LEN]
+        ct_tag = frame_payload[CRYPTO_HDR_LEN:]
+        nonce = src_mac[2:6] + struct.pack(">II", boot_id, ctr)
+        aad = src_mac + hdr
+        if self._aead is not None:
+            try:
+                pt = self._aead.decrypt(nonce, ct_tag, aad)
+            except Exception:
+                return None
+        else:
+            pt = _pure_aes128_gcm_decrypt(self.key, nonce, ct_tag, aad)
+            if pt is None:
+                return None
+        state = self._replay.get(src_mac)
+        if state is None or state[0] != boot_id:
+            self._replay[src_mac] = (boot_id, ctr, 1)
+            return pt
+        _, max_ctr, mask = state
+        if ctr > max_ctr:
+            shift = ctr - max_ctr
+            mask = ((mask << shift) | 1) & ((1 << 64) - 1) if shift < 64 else 1
+            self._replay[src_mac] = (boot_id, ctr, mask)
+            return pt
+        delta = max_ctr - ctr
+        if delta >= 64 or (mask & (1 << delta)):
+            return None
+        mask |= (1 << delta)
+        self._replay[src_mac] = (boot_id, max_ctr, mask)
+        return pt
+
 
 def attr(atype, payload):
     n = 4 + len(payload)
@@ -374,14 +638,26 @@ class rpiNow:
     that broadcast frames from other nodes are not reported
     by the stock firmware, only frames addressed to this
     device (unicast) arrive.
+
+    Channel following: when channel=None (default), follows the
+    associated AP's 2.4 GHz channel on iface (so STA + P2P-Device
+    share a single channel without dropping NetworkManager/SSH).
+    Encryption: pass psk=... for opt-in AES-128-GCM payload
+    encryption (non-wire-compatible with ESP-NOW CCMP).
     """
 
-    def __init__(self, iface="wlan0", version=2, verbose=False):
+    def __init__(self, iface="wlan0", version=2, channel=None,
+                 psk=None, verbose=False):
+        self.iface = iface
         self.version = version
         self.verbose = verbose
         self._seq = 0
         self._next_roc = 0.0
         self._created = False
+        self._started_by_us = False
+        self._pending_events = []
+        self._crypto = AppCrypto(psk) if psk is not None else None
+
         g = Genl()
         self._g = g
         fam, grps = resolveFamily(g, "nl80211")
@@ -395,15 +671,25 @@ class rpiNow:
             except OSError as e:
                 self._diag("group %d join failed: %s" % (grp, e))
         with open("/sys/class/net/%s/ifindex" % iface) as f:
-            ifindex = int(f.read().strip())
+            self._ifindex = int(f.read().strip())
         err, attrs, _ = g.request(
             fam, CMD_GET_INTERFACE,
-            attr_u32(ATTR_IFINDEX, ifindex))
+            attr_u32(ATTR_IFINDEX, self._ifindex))
         if err:
             raise RuntimeError(
                 "GET_INTERFACE %s failed: %d" % (iface, err))
         wiphy = struct.unpack("<I", attrs[ATTR_WIPHY][0])[0]
-        # Prefer the P2P-Device wdev the driver itself created;
+
+        if channel is not None:
+            self._auto_channel = False
+            self.channel = int(channel)
+            self.freq = channelToFreq(self.channel)
+        else:
+            self._auto_channel = True
+            self.freq, self.channel = self._resolve_ap_channel(attrs)
+        self._last_chan_check = time.monotonic()
+
+        # Prefer the P2P-Device wdev the driver/wpa_supplicant created;
         # only create our own when none exists.
         candidates = []
         for (dcmd, dattrs) in g.dump(fam, CMD_GET_INTERFACE):
@@ -431,26 +717,38 @@ class rpiNow:
                 (struct.unpack("<Q", attrs[ATTR_WDEV][0])[0],
                  attrs[ATTR_MAC][0], p2p_name))
             self._created = True
-        # wpa_supplicant may already have started its own P2P
-        # device (START then fails with -EBUSY): try each
-        # candidate until one starts.
+
+        # If NetworkManager / wpa_supplicant is running, it has usually
+        # already started p2p-dev-wlan0 so START_P2P_DEVICE returns -EBUSY.
+        # Reuse the already-started P2P-Device wdev without stopping NM.
         self._wdev = None
+        busy_candidate = None
         last_err = None
         for (cwdev, cmac, cname) in candidates:
             err, _, ev = g.request(
                 fam, CMD_START_P2P_DEVICE,
                 attr_u64(ATTR_WDEV, cwdev),
                 expect_response=False)
-            if err:
-                self._diag("START_P2P_DEVICE wdev 0x%x "
-                           "failed: %d" % (cwdev, err))
+            if err == 0:
+                self._wdev, self.mac, self.name = cwdev, cmac, cname
+                self._started_by_us = True
+                break
+            if err == -errno.EBUSY and busy_candidate is None:
+                self._diag("P2P_DEVICE %s already started (-EBUSY); "
+                           "reusing alongside wpa_supplicant" % cname)
+                busy_candidate = (cwdev, cmac, cname)
                 last_err = err
                 continue
-            self._wdev, self.mac, self.name = cwdev, cmac, cname
-            break
+            self._diag("START_P2P_DEVICE wdev 0x%x "
+                       "failed: %d" % (cwdev, err))
+            last_err = err
+        if self._wdev is None and busy_candidate is not None:
+            self._wdev, self.mac, self.name = busy_candidate
+            self._started_by_us = False
         if self._wdev is None:
             raise RuntimeError(
                 "START_P2P_DEVICE failed: %d" % last_err)
+
         # register for ESP-NOW frames (vendor action, Espressif OUI)
         err, _, _ = g.request(
             fam, CMD_REGISTER_FRAME,
@@ -461,56 +759,123 @@ class rpiNow:
             expect_response=False)
         if err:
             raise RuntimeError("REGISTER_FRAME failed: %d" % err)
-        self._diag("ESP-NOW node on %s, v%d" % (self.name, version))
+        self._diag("ESP-NOW node on %s, v%d, ch %d (%d MHz)%s"
+                   % (self.name, version, self.channel, self.freq,
+                      ", encrypted" if self._crypto else ""))
+
+    def _resolve_ap_channel(self, attrs):
+        if ATTR_WIPHY_FREQ in attrs:
+            ap_freq = struct.unpack("<I", attrs[ATTR_WIPHY_FREQ][0])[0]
+            if is24GhzFreq(ap_freq):
+                ch = freqToChannel(ap_freq)
+                self._diag("following %s AP on ch %d (%d MHz)"
+                           % (self.iface, ch, ap_freq))
+                return ap_freq, ch
+            if ap_freq > 2500:
+                ch5 = freqToChannel(ap_freq)
+                self._diag("WARNING: %s is on 5 GHz (ch %s, %d MHz); "
+                           "ESP32/C3/S3/C6 only support 2.4 GHz; "
+                           "falling back to ch 1 (2412 MHz)"
+                           % (self.iface, ch5, ap_freq))
+                return FREQ_CH1, 1
+        self._diag("%s not associated on 2.4 GHz; defaulting to ch 1"
+                   % self.iface)
+        return FREQ_CH1, 1
+
+    def _maybe_refresh_channel(self):
+        if not self._auto_channel:
+            return
+        now = time.monotonic()
+        if now - self._last_chan_check < 5.0:
+            return
+        self._last_chan_check = now
+        err, attrs, ev = self._g.request(
+            self._fam, CMD_GET_INTERFACE,
+            attr_u32(ATTR_IFINDEX, self._ifindex),
+            timeout=1.0)
+        if ev:
+            for item in ev:
+                self._pending_events.append((item[0], 0, item[1], item[2], 0))
+        if err or ATTR_WIPHY_FREQ not in attrs:
+            return
+        ap_freq = struct.unpack("<I", attrs[ATTR_WIPHY_FREQ][0])[0]
+        if is24GhzFreq(ap_freq) and ap_freq != self.freq:
+            old_ch = self.channel
+            self.freq = ap_freq
+            self.channel = freqToChannel(ap_freq)
+            self._next_roc = 0.0
+            self._diag("AP channel changed: ch %d -> ch %d (%d MHz)"
+                       % (old_ch, self.channel, self.freq))
 
     def _diag(self, msg):
         if self.verbose:
             print("[diag] " + msg)
 
     def send(self, payload, dst=BROADCAST):
-        frame = buildActionFrame(self.mac, dst, payload,
+        wire_payload = (self._crypto.seal(self.mac, payload)
+                        if self._crypto is not None else payload)
+        frame = buildActionFrame(self.mac, dst, wire_payload,
                                    seq=self._seq,
                                    version=self.version)
         self._seq += 1
         self._g.send(self._fam, CMD_FRAME,
                      attr_u64(ATTR_WDEV, self._wdev)
-                     + attr_u32(ATTR_WIPHY_FREQ, FREQ_CH1)
+                     + attr_u32(ATTR_WIPHY_FREQ, self.freq)
                      + attr(ATTR_OFFCHANNEL_TX_OK, b"")
                      + attr(ATTR_FRAME, frame),
                      NLM_F_REQUEST)
 
     def poll(self, timeout=0.3):
         """Wait up to timeout seconds; return [(src, payload)]."""
+        self._maybe_refresh_channel()
         now = time.monotonic()
         if now >= self._next_roc:
             err, rattrs, ev = self._g.request(
                 self._fam, CMD_REMAIN_ON_CHANNEL,
                 attr_u64(ATTR_WDEV, self._wdev)
-                + attr_u32(ATTR_WIPHY_FREQ, FREQ_CH1)
+                + attr_u32(ATTR_WIPHY_FREQ, self.freq)
                 + attr_u32(ATTR_DURATION, 4500),
                 timeout=2.0)
+            if ev:
+                for item in ev:
+                    self._pending_events.append(
+                        (item[0], 0, item[1], item[2], 0))
             if err:
                 self._diag("REMAIN_ON_CHANNEL error: %d" % err)
-            self._next_roc = now + 4.4
+                self._next_roc = now + (0.5 if err == -errno.EBUSY else 4.4)
+            else:
+                self._next_roc = now + 4.4
+        msgs = self._pending_events
+        self._pending_events = []
+        msgs.extend(self._g.recv_all(timeout))
         out = []
-        for (mtype, mseq, cmd, mattrs, err) in \
-                self._g.recv_all(timeout):
+        for (mtype, mseq, cmd, mattrs, err) in msgs:
             if mtype == NLMSG_ERROR or cmd != CMD_FRAME:
                 continue
             if ATTR_FRAME not in mattrs:
                 continue  # TX cookie reply, not a received frame
             p = parseActionFrame(mattrs[ATTR_FRAME][0])
-            if p is not None:
+            if p is None:
+                continue
+            if self._crypto is not None:
+                pt = self._crypto.open(p["src"], p["payload"])
+                if pt is None:
+                    self._diag("dropped unauthenticated/replayed frame from %s"
+                               % macStr(p["src"]))
+                    continue
+                out.append((p["src"], pt))
+            else:
                 out.append((p["src"], p["payload"]))
         return out
 
     def close(self):
-        self._g.send(self._fam, CMD_STOP_P2P_DEVICE,
-                     attr_u64(ATTR_WDEV, self._wdev))
+        if self._started_by_us:
+            self._g.send(self._fam, CMD_STOP_P2P_DEVICE,
+                         attr_u64(ATTR_WDEV, self._wdev))
         if self._created:
             self._g.send(self._fam, CMD_DEL_INTERFACE,
                          attr_u64(ATTR_WDEV, self._wdev))
-
+        self._g.sock.close()
     def __enter__(self):
         return self
 
@@ -583,6 +948,62 @@ def selftest():
     check("v1 too long rejected",
           _raises(lambda: buildActionFrame(
               src, BROADCAST, b"x" * 251, version=1)))
+
+    # Channel / frequency mapping
+    check("ch 1 -> 2412", channelToFreq(1) == 2412)
+    check("ch 6 -> 2437", channelToFreq(6) == 2437)
+    check("ch 11 -> 2462", channelToFreq(11) == 2462)
+    check("ch 14 -> 2484", channelToFreq(14) == 2484)
+    check("2437 -> ch 6", freqToChannel(2437) == 6)
+    check("5180 -> ch 36 (5GHz)", freqToChannel(5180) == 36 and not is24GhzFreq(5180))
+    check("ch 0 rejected", _raises(lambda: channelToFreq(0)))
+    check("ch 15 rejected", _raises(lambda: channelToFreq(15)))
+
+    # Pure-Python AES-128-GCM vs cryptography.AESGCM (if installed)
+    key16 = bytes.fromhex("00112233445566778899aabbccddeeff")
+    nonce12 = bytes.fromhex("a1b2c3d4e5f60708090a0b0c")
+    aad_t = b"\xaa" * 16
+    for sz in (0, 1, 16, 37, 224, 1444):
+        pt_t = bytes((i * 13) % 256 for i in range(sz))
+        ct_pure = _pure_aes128_gcm_encrypt(key16, nonce12, pt_t, aad_t)
+        dec_pure = _pure_aes128_gcm_decrypt(key16, nonce12, ct_pure, aad_t)
+        check("pure AES-GCM round-trip len %d" % sz, dec_pure == pt_t)
+        if _CryptoAESGCM is not None:
+            ct_lib = _CryptoAESGCM(key16).encrypt(nonce12, pt_t, aad_t)
+            check("pure AES-GCM matches cryptography len %d" % sz, ct_pure == ct_lib)
+
+    # AppCrypto + frame round-trip + tamper + replay protection
+    psk_a = AppCrypto("rpinow-test-psk", boot_id=0x12345678)
+    psk_b = AppCrypto("rpinow-test-psk", boot_id=0x9ABCDEF0)
+    psk_wrong = AppCrypto("wrong-psk", boot_id=0x11111111)
+    sealed1 = psk_a.seal(src, b"secret telemetry 1")
+    sealed2 = psk_a.seal(src, b"secret telemetry 2")
+    sealed3 = psk_a.seal(src, b"secret telemetry 3")
+    f_enc = buildActionFrame(src, BROADCAST, sealed1, seq=10, version=2)
+    p_enc = parseActionFrame(f_enc)
+    check("encrypted frame round-trip",
+          p_enc is not None and psk_b.open(p_enc["src"], p_enc["payload"]) == b"secret telemetry 1")
+    check("replay rejected",
+          psk_b.open(src, sealed1) is None)
+    check("out-of-order 3 accepted",
+          psk_b.open(src, sealed3) == b"secret telemetry 3")
+    check("out-of-order 2 accepted",
+          psk_b.open(src, sealed2) == b"secret telemetry 2")
+    check("duplicate 2 rejected",
+          psk_b.open(src, sealed2) is None)
+    tampered = bytearray(sealed3)
+    tampered[-1] ^= 0x01
+    check("tampered tag rejected", psk_b.open(src, bytes(tampered)) is None)
+    check("wrong key rejected", psk_wrong.open(src, sealed1) is None)
+    check("wrong src_mac rejected",
+          AppCrypto("rpinow-test-psk").open(b"\x00" * 6, sealed1) is None)
+    check("plaintext rejected when encrypted",
+          psk_b.open(src, b"hello from pi 0") is None)
+    psk_a_reboot = AppCrypto("rpinow-test-psk", boot_id=0x22222222)
+    sealed_rb = psk_a_reboot.seal(src, b"after reboot")
+    check("new boot_id accepted",
+          psk_b.open(src, sealed_rb) == b"after reboot")
+
     print("selftest: %d/%d passed" % (ok, total))
     return 0 if ok == total else 1
 

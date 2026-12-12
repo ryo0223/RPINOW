@@ -7,6 +7,15 @@
 // vendor action frames to the host; unicast to its own MAC is
 // reported. That is the RPINOW way.
 //
+// Features:
+//   - Channel following: fixed channel, follow home AP SSID
+//     (beginFollowAP), or scan channels 1..13 for the Pi (beginScanForPi).
+//   - Opt-in AES-128-GCM application-layer encryption (setPsk /
+//     setPskPassphrase) with replay protection, compatible with
+//     rpiNow(..., psk=...). Note: NOT wire-compatible with Espressif
+//     PMK/LMK CCMP encryption (stock BCM43438 cannot inject LMKs and
+//     CCMP does not encrypt broadcast frames).
+//
 // Usage:
 //   #include <espNowNode.h>
 //   espNowNode node;
@@ -26,6 +35,12 @@
 #define ESPNOW_MASK_MAC 1
 #endif
 
+#define RPINOW_CRYPTO_MAGIC    0xE1
+#define RPINOW_CRYPTO_VERSION  0x01
+#define RPINOW_CRYPTO_HDR_LEN  10
+#define RPINOW_CRYPTO_TAG_LEN  16
+#define RPINOW_CRYPTO_OVERHEAD (RPINOW_CRYPTO_HDR_LEN + RPINOW_CRYPTO_TAG_LEN)
+
 class espNowNode {
  public:
   // Receive callback: sender MAC, payload, length.
@@ -37,7 +52,31 @@ class espNowNode {
   // Station mode, fixed channel, ESP-NOW init, broadcast peer.
   bool begin(uint8_t channel = 1);
 
-  // Call from loop(): adds the learned Pi peer when pending.
+  // Follow home AP's 2.4 GHz channel by scanning for `ssid` (no Wi-Fi
+  // association). Falls back to `fallbackChannel` if SSID is not found.
+  // If `rescanTimeoutMs` > 0 and no Pi frame arrives for that duration,
+  // loop() re-scans `ssid` and updates the channel if the AP moved.
+  bool beginFollowAP(const char *ssid, uint8_t fallbackChannel = 1,
+                     uint32_t rescanTimeoutMs = 30000);
+
+  // Hop channels 1..13 (dwelling `dwellMs` each) until a frame from the Pi
+  // is heard, or fall back to `fallbackChannel`. If `rescanTimeoutMs` > 0
+  // and silence exceeds it, loop() re-scans channels 1..13.
+  bool beginScanForPi(uint16_t dwellMs = 350, uint8_t fallbackChannel = 1,
+                      uint32_t rescanTimeoutMs = 30000);
+
+  // Switch Wi-Fi and ESP-NOW peers to a new 2.4 GHz channel (1..14).
+  bool setChannel(uint8_t ch);
+  uint8_t getChannel() const { return channel; }
+
+  // Opt-in application-layer AES-128-GCM encryption (non-wire-compatible
+  // with ESP-NOW PMK/LMK CCMP). Call before or after begin().
+  bool setPsk(const uint8_t key[16]);
+  bool setPskPassphrase(const char *passphrase);
+  void clearPsk();
+  bool isEncrypted() const { return pskEnabled; }
+
+  // Call from loop(): adds learned Pi peer and handles channel re-sync.
   void loop();
 
   bool sendBroadcast(const char *msg);
@@ -50,18 +89,47 @@ class espNowNode {
   bool piKnown() const { return piPeerKnown; }
   const char *chipName() const;
 
-  // Optional user callback, called for every received frame.
+  // Optional user callback, called for every accepted frame.
   void setOnReceive(recvCallback cb) { userCb = cb; }
 
  private:
+  struct ReplayEntry {
+    uint8_t mac[6];
+    uint32_t bootId;
+    uint32_t maxCtr;
+    uint64_t mask;
+    bool used;
+  };
+
   static void onDataRecv(const void *info, const uint8_t *data, int len);
   void handleRecv(const uint8_t *srcMac, const uint8_t *data, int len);
+  bool sendRaw(const uint8_t *dstMac, const uint8_t *data, size_t len);
+  uint8_t scanApChannel(const char *ssid);
+  bool scanChannelsForPi(uint16_t dwellMs);
+  bool sealPayload(const uint8_t *pt, size_t ptLen,
+                   uint8_t *out, size_t *outLen);
+  bool openPayload(const uint8_t *srcMac, const uint8_t *in, size_t inLen,
+                   uint8_t *ptOut, size_t *ptLen);
+  bool checkAndRecordReplay(const uint8_t *srcMac, uint32_t bootId,
+                            uint32_t ctr);
 
   uint8_t channel;
+  uint8_t staMac[6];
   uint8_t piMac[6];
   uint8_t pendingPiMac[6];
   bool piPeerKnown;
   bool piPeerPending;
+  bool pskEnabled;
+  uint8_t psk[16];
+  uint32_t bootId;
+  uint32_t txCounter;
+  char followSsid[33];
+  bool followApMode;
+  bool scanPiMode;
+  uint16_t scanDwellMs;
+  uint32_t rescanTimeoutMs;
+  unsigned long lastPiHeardMs;
+  ReplayEntry replayTable[8];
   recvCallback userCb;
   static espNowNode *instance;
 };
