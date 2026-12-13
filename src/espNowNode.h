@@ -26,6 +26,8 @@
 #define ESP_NOW_NODE_H
 
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 // Display-only option: with ESPNOW_MASK_MAC 1, printed MAC addresses
 // show only the OUI (maker) part, as AA:BB:CC:XX:XX:XX(label), so
@@ -106,6 +108,8 @@ class espNowNode {
   bool sendRaw(const uint8_t *dstMac, const uint8_t *data, size_t len);
   uint8_t scanApChannel(const char *ssid);
   bool scanChannelsForPi(uint16_t dwellMs);
+  void lockCrypto();
+  void unlockCrypto();
   bool sealPayload(const uint8_t *pt, size_t ptLen,
                    uint8_t *out, size_t *outLen);
   bool openPayload(const uint8_t *srcMac, const uint8_t *in, size_t inLen,
@@ -130,6 +134,9 @@ class espNowNode {
   uint32_t rescanTimeoutMs;
   unsigned long lastPiHeardMs;
   ReplayEntry replayTable[8];
+  uint8_t rxPtBuf[1470];
+  uint8_t txSealBuf[1470];
+  SemaphoreHandle_t cryptoMutex;
   recvCallback userCb;
   static espNowNode *instance;
 };

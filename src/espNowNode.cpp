@@ -34,6 +34,7 @@ espNowNode::espNowNode()
       scanDwellMs(350),
       rescanTimeoutMs(0),
       lastPiHeardMs(0),
+      cryptoMutex(NULL),
       userCb(NULL) {
   memset(staMac, 0, sizeof(staMac));
   memset(piMac, 0, sizeof(piMac));
@@ -41,6 +42,8 @@ espNowNode::espNowNode()
   memset(psk, 0, sizeof(psk));
   memset(followSsid, 0, sizeof(followSsid));
   memset(replayTable, 0, sizeof(replayTable));
+  memset(rxPtBuf, 0, sizeof(rxPtBuf));
+  memset(txSealBuf, 0, sizeof(txSealBuf));
   instance = this;
 }
 
@@ -118,12 +121,32 @@ static void payloadName(const uint8_t *data, int len, char *out, size_t outSize)
   out[i] = '\0';
 }
 
+void espNowNode::lockCrypto() {
+  if (cryptoMutex == NULL) {
+    cryptoMutex = xSemaphoreCreateMutex();
+  }
+  if (cryptoMutex != NULL) {
+    xSemaphoreTake(cryptoMutex, portMAX_DELAY);
+  }
+}
+
+void espNowNode::unlockCrypto() {
+  if (cryptoMutex != NULL) {
+    xSemaphoreGive(cryptoMutex);
+  }
+}
+
 bool espNowNode::setPsk(const uint8_t key[16]) {
   if (key == NULL) {
+    Serial.println("setPsk failed: NULL key");
     return false;
   }
 #if RPINOW_USE_PSA_CRYPTO
-  if (psa_crypto_init() != PSA_SUCCESS) {
+  lockCrypto();
+  psa_status_t st = psa_crypto_init();
+  unlockCrypto();
+  if (st != PSA_SUCCESS) {
+    Serial.printf("setPsk: psa_crypto_init failed: %d\n", (int)st);
     return false;
   }
 #endif
@@ -137,18 +160,25 @@ bool espNowNode::setPsk(const uint8_t key[16]) {
 
 bool espNowNode::setPskPassphrase(const char *passphrase) {
   if (passphrase == NULL || passphrase[0] == '\0') {
+    Serial.println("setPskPassphrase failed: empty passphrase");
     return false;
   }
   uint8_t digest[32];
 #if RPINOW_USE_PSA_CRYPTO
-  if (psa_crypto_init() != PSA_SUCCESS) {
+  lockCrypto();
+  psa_status_t st = psa_crypto_init();
+  if (st != PSA_SUCCESS) {
+    unlockCrypto();
+    Serial.printf("setPskPassphrase: psa_crypto_init failed: %d\n", (int)st);
     return false;
   }
   size_t hashLen = 0;
-  if (psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)passphrase,
-                       strlen(passphrase), digest, sizeof(digest),
-                       &hashLen) != PSA_SUCCESS ||
-      hashLen != sizeof(digest)) {
+  st = psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)passphrase,
+                        strlen(passphrase), digest, sizeof(digest), &hashLen);
+  unlockCrypto();
+  if (st != PSA_SUCCESS || hashLen != sizeof(digest)) {
+    Serial.printf("setPskPassphrase: psa_hash_compute failed: %d (len=%u)\n",
+                  (int)st, (unsigned)hashLen);
     return false;
   }
 #else
@@ -166,6 +196,7 @@ void espNowNode::clearPsk() {
 bool espNowNode::sealPayload(const uint8_t *pt, size_t ptLen,
                              uint8_t *out, size_t *outLen) {
   if (!pskEnabled) {
+    Serial.println("sealPayload failed: pskEnabled=false");
     return false;
   }
   txCounter++;
@@ -188,7 +219,11 @@ bool espNowNode::sealPayload(const uint8_t *pt, size_t ptLen,
   memcpy(aad + 6, out, RPINOW_CRYPTO_HDR_LEN);
 
 #if RPINOW_USE_PSA_CRYPTO
-  if (psa_crypto_init() != PSA_SUCCESS) {
+  lockCrypto();
+  psa_status_t st = psa_crypto_init();
+  if (st != PSA_SUCCESS) {
+    unlockCrypto();
+    Serial.printf("sealPayload: psa_crypto_init failed: %d\n", (int)st);
     return false;
   }
   psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
@@ -198,9 +233,11 @@ bool espNowNode::sealPayload(const uint8_t *pt, size_t ptLen,
   psa_set_key_algorithm(&attr, PSA_ALG_GCM);
 
   psa_key_id_t keyId = {};
-  psa_status_t st = psa_import_key(&attr, psk, sizeof(psk), &keyId);
+  st = psa_import_key(&attr, psk, sizeof(psk), &keyId);
   psa_reset_key_attributes(&attr);
   if (st != PSA_SUCCESS) {
+    unlockCrypto();
+    Serial.printf("sealPayload: psa_import_key failed: %d\n", (int)st);
     return false;
   }
 
@@ -212,7 +249,11 @@ bool espNowNode::sealPayload(const uint8_t *pt, size_t ptLen,
                         out + RPINOW_CRYPTO_HDR_LEN,
                         ptLen + RPINOW_CRYPTO_TAG_LEN, &ctTagLen);
   psa_destroy_key(keyId);
+  unlockCrypto();
   if (st != PSA_SUCCESS || ctTagLen != ptLen + RPINOW_CRYPTO_TAG_LEN) {
+    Serial.printf("sealPayload: psa_aead_encrypt failed: %d (ctTagLen=%u, expected=%u)\n",
+                  (int)st, (unsigned)ctTagLen,
+                  (unsigned)(ptLen + RPINOW_CRYPTO_TAG_LEN));
     return false;
   }
 #else
@@ -227,6 +268,7 @@ bool espNowNode::sealPayload(const uint8_t *pt, size_t ptLen,
   }
   mbedtls_gcm_free(&gcm);
   if (rc != 0) {
+    Serial.printf("sealPayload: mbedtls_gcm failed: %d\n", rc);
     return false;
   }
 #endif
@@ -276,14 +318,19 @@ bool espNowNode::checkAndRecordReplay(const uint8_t *srcMac,
 bool espNowNode::openPayload(const uint8_t *srcMac, const uint8_t *in,
                              size_t inLen, uint8_t *ptOut, size_t *ptLen) {
   if (!pskEnabled || inLen < RPINOW_CRYPTO_OVERHEAD) {
+    Serial.printf("openPayload: rejected (psk=%d, len=%u)\n",
+                  (int)pskEnabled, (unsigned)inLen);
     return false;
   }
   if (in[0] != RPINOW_CRYPTO_MAGIC || in[1] != RPINOW_CRYPTO_VERSION) {
+    Serial.printf("openPayload: bad header magic=0x%02X ver=0x%02X\n",
+                  in[0], in[1]);
     return false;
   }
   uint32_t peerBootId = readBE32(in + 2);
   uint32_t ctr = readBE32(in + 6);
   if (ctr == 0) {
+    Serial.println("openPayload: ctr=0 rejected");
     return false;
   }
   size_t ctLen = inLen - RPINOW_CRYPTO_OVERHEAD;
@@ -297,7 +344,11 @@ bool espNowNode::openPayload(const uint8_t *srcMac, const uint8_t *in,
   memcpy(aad + 6, in, RPINOW_CRYPTO_HDR_LEN);
 
 #if RPINOW_USE_PSA_CRYPTO
-  if (psa_crypto_init() != PSA_SUCCESS) {
+  lockCrypto();
+  psa_status_t st = psa_crypto_init();
+  if (st != PSA_SUCCESS) {
+    unlockCrypto();
+    Serial.printf("openPayload: psa_crypto_init failed: %d\n", (int)st);
     return false;
   }
   psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
@@ -307,9 +358,11 @@ bool espNowNode::openPayload(const uint8_t *srcMac, const uint8_t *in,
   psa_set_key_algorithm(&attr, PSA_ALG_GCM);
 
   psa_key_id_t keyId = {};
-  psa_status_t st = psa_import_key(&attr, psk, sizeof(psk), &keyId);
+  st = psa_import_key(&attr, psk, sizeof(psk), &keyId);
   psa_reset_key_attributes(&attr);
   if (st != PSA_SUCCESS) {
+    unlockCrypto();
+    Serial.printf("openPayload: psa_import_key failed: %d\n", (int)st);
     return false;
   }
 
@@ -320,7 +373,10 @@ bool espNowNode::openPayload(const uint8_t *srcMac, const uint8_t *in,
                         ctLen + RPINOW_CRYPTO_TAG_LEN,
                         ptOut, ctLen, &decLen);
   psa_destroy_key(keyId);
+  unlockCrypto();
   if (st != PSA_SUCCESS || decLen != ctLen) {
+    Serial.printf("openPayload: psa_aead_decrypt failed: %d (decLen=%u, ctLen=%u)\n",
+                  (int)st, (unsigned)decLen, (unsigned)ctLen);
     return false;
   }
 #else
@@ -335,10 +391,13 @@ bool espNowNode::openPayload(const uint8_t *srcMac, const uint8_t *in,
   }
   mbedtls_gcm_free(&gcm);
   if (rc != 0) {
+    Serial.printf("openPayload: mbedtls_gcm_auth_decrypt failed: %d\n", rc);
     return false;
   }
 #endif
   if (!checkAndRecordReplay(srcMac, peerBootId, ctr)) {
+    Serial.printf("openPayload: replay rejected (bootId=0x%08lX ctr=%lu)\n",
+                  (unsigned long)peerBootId, (unsigned long)ctr);
     return false;
   }
   *ptLen = ctLen;
@@ -535,17 +594,30 @@ void espNowNode::loop() {
 
 bool espNowNode::sendRaw(const uint8_t *dstMac, const uint8_t *data, size_t len) {
   if (!pskEnabled) {
-    return esp_now_send(dstMac, data, len) == ESP_OK;
+    esp_err_t err = esp_now_send(dstMac, data, len);
+    if (err != ESP_OK) {
+      Serial.printf("esp_now_send failed: %d\n", (int)err);
+      return false;
+    }
+    return true;
   }
-  if (len > 1470 - RPINOW_CRYPTO_OVERHEAD) {
+  if (len > sizeof(txSealBuf) - RPINOW_CRYPTO_OVERHEAD) {
+    Serial.printf("sendRaw: payload too long (%u > %u)\n",
+                  (unsigned)len,
+                  (unsigned)(sizeof(txSealBuf) - RPINOW_CRYPTO_OVERHEAD));
     return false;
   }
-  uint8_t buf[1470];
   size_t outLen = 0;
-  if (!sealPayload(data, len, buf, &outLen)) {
+  if (!sealPayload(data, len, txSealBuf, &outLen)) {
     return false;
   }
-  return esp_now_send(dstMac, buf, outLen) == ESP_OK;
+  esp_err_t err = esp_now_send(dstMac, txSealBuf, outLen);
+  if (err != ESP_OK) {
+    Serial.printf("esp_now_send (encrypted, len=%u) failed: %d\n",
+                  (unsigned)outLen, (int)err);
+    return false;
+  }
+  return true;
 }
 
 bool espNowNode::sendBroadcast(const uint8_t *data, size_t len) {
@@ -577,17 +649,19 @@ void espNowNode::onDataRecv(const void *info, const uint8_t *data, int len) {
 
 void espNowNode::handleRecv(const uint8_t *srcMac,
                             const uint8_t *data, int len) {
-  uint8_t ptBuf[1470];
   const uint8_t *msgData = data;
   int msgLen = len;
 
   if (pskEnabled) {
     size_t ptLen = 0;
-    if (len > (int)sizeof(ptBuf) ||
-        !openPayload(srcMac, data, (size_t)len, ptBuf, &ptLen)) {
+    if (len > (int)sizeof(rxPtBuf)) {
+      Serial.printf("handleRecv: encrypted frame too large (%d)\n", len);
+      return;
+    }
+    if (!openPayload(srcMac, data, (size_t)len, rxPtBuf, &ptLen)) {
       return;  // reject unencrypted, tampered, or replayed frames
     }
-    msgData = ptBuf;
+    msgData = rxPtBuf;
     msgLen = (int)ptLen;
   }
 
