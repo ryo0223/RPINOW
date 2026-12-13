@@ -7,8 +7,16 @@
 #include <esp_now.h>
 #include <esp_random.h>
 #include <esp_wifi.h>
+#if __has_include(<mbedtls/gcm.h>) && __has_include(<mbedtls/sha256.h>)
 #include <mbedtls/gcm.h>
 #include <mbedtls/sha256.h>
+#define RPINOW_USE_PSA_CRYPTO 0
+#elif __has_include(<psa/crypto.h>)
+#include <psa/crypto.h>
+#define RPINOW_USE_PSA_CRYPTO 1
+#else
+#error "Neither mbedtls/gcm.h nor psa/crypto.h is available"
+#endif
 
 static const uint8_t BROADCAST_MAC[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
@@ -114,6 +122,11 @@ bool espNowNode::setPsk(const uint8_t key[16]) {
   if (key == NULL) {
     return false;
   }
+#if RPINOW_USE_PSA_CRYPTO
+  if (psa_crypto_init() != PSA_SUCCESS) {
+    return false;
+  }
+#endif
   memcpy(psk, key, 16);
   bootId = esp_random();
   txCounter = 0;
@@ -127,7 +140,20 @@ bool espNowNode::setPskPassphrase(const char *passphrase) {
     return false;
   }
   uint8_t digest[32];
+#if RPINOW_USE_PSA_CRYPTO
+  if (psa_crypto_init() != PSA_SUCCESS) {
+    return false;
+  }
+  size_t hashLen = 0;
+  if (psa_hash_compute(PSA_ALG_SHA_256, (const uint8_t *)passphrase,
+                       strlen(passphrase), digest, sizeof(digest),
+                       &hashLen) != PSA_SUCCESS ||
+      hashLen != sizeof(digest)) {
+    return false;
+  }
+#else
   mbedtls_sha256((const uint8_t *)passphrase, strlen(passphrase), digest, 0);
+#endif
   return setPsk(digest);
 }
 
@@ -161,6 +187,35 @@ bool espNowNode::sealPayload(const uint8_t *pt, size_t ptLen,
   memcpy(aad, staMac, 6);
   memcpy(aad + 6, out, RPINOW_CRYPTO_HDR_LEN);
 
+#if RPINOW_USE_PSA_CRYPTO
+  if (psa_crypto_init() != PSA_SUCCESS) {
+    return false;
+  }
+  psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
+  psa_set_key_bits(&attr, 128);
+  psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_ENCRYPT);
+  psa_set_key_algorithm(&attr, PSA_ALG_GCM);
+
+  psa_key_id_t keyId = {};
+  psa_status_t st = psa_import_key(&attr, psk, sizeof(psk), &keyId);
+  psa_reset_key_attributes(&attr);
+  if (st != PSA_SUCCESS) {
+    return false;
+  }
+
+  const uint8_t dummy = 0;
+  const uint8_t *ptIn = (ptLen > 0) ? pt : &dummy;
+  size_t ctTagLen = 0;
+  st = psa_aead_encrypt(keyId, PSA_ALG_GCM, nonce, sizeof(nonce),
+                        aad, sizeof(aad), ptIn, ptLen,
+                        out + RPINOW_CRYPTO_HDR_LEN,
+                        ptLen + RPINOW_CRYPTO_TAG_LEN, &ctTagLen);
+  psa_destroy_key(keyId);
+  if (st != PSA_SUCCESS || ctTagLen != ptLen + RPINOW_CRYPTO_TAG_LEN) {
+    return false;
+  }
+#else
   mbedtls_gcm_context gcm;
   mbedtls_gcm_init(&gcm);
   int rc = mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, psk, 128);
@@ -174,6 +229,7 @@ bool espNowNode::sealPayload(const uint8_t *pt, size_t ptLen,
   if (rc != 0) {
     return false;
   }
+#endif
   *outLen = RPINOW_CRYPTO_HDR_LEN + ptLen + RPINOW_CRYPTO_TAG_LEN;
   return true;
 }
@@ -240,6 +296,34 @@ bool espNowNode::openPayload(const uint8_t *srcMac, const uint8_t *in,
   memcpy(aad, srcMac, 6);
   memcpy(aad + 6, in, RPINOW_CRYPTO_HDR_LEN);
 
+#if RPINOW_USE_PSA_CRYPTO
+  if (psa_crypto_init() != PSA_SUCCESS) {
+    return false;
+  }
+  psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
+  psa_set_key_bits(&attr, 128);
+  psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_DECRYPT);
+  psa_set_key_algorithm(&attr, PSA_ALG_GCM);
+
+  psa_key_id_t keyId = {};
+  psa_status_t st = psa_import_key(&attr, psk, sizeof(psk), &keyId);
+  psa_reset_key_attributes(&attr);
+  if (st != PSA_SUCCESS) {
+    return false;
+  }
+
+  size_t decLen = 0;
+  st = psa_aead_decrypt(keyId, PSA_ALG_GCM, nonce, sizeof(nonce),
+                        aad, sizeof(aad),
+                        in + RPINOW_CRYPTO_HDR_LEN,
+                        ctLen + RPINOW_CRYPTO_TAG_LEN,
+                        ptOut, ctLen, &decLen);
+  psa_destroy_key(keyId);
+  if (st != PSA_SUCCESS || decLen != ctLen) {
+    return false;
+  }
+#else
   mbedtls_gcm_context gcm;
   mbedtls_gcm_init(&gcm);
   int rc = mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, psk, 128);
@@ -253,6 +337,7 @@ bool espNowNode::openPayload(const uint8_t *srcMac, const uint8_t *in,
   if (rc != 0) {
     return false;
   }
+#endif
   if (!checkAndRecordReplay(srcMac, peerBootId, ctr)) {
     return false;
   }

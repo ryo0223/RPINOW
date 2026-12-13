@@ -1,4 +1,4 @@
-// espNowNode.h - ESP-NOW node library for RPINOW (ESP32 Arduino core 3.x)
+// espNowNode.h - ESP-NOW node library for RPINOW (ESP32 Arduino core 3.x / 4.x)
 //
 // Broadcast hello, plus unicast to the Pi: when a frame from the Pi
 // ("hello from pi N") is received, the Pi's sender MAC is learned

@@ -3,7 +3,7 @@
 // Broadcast "hello from <chip> N" every 5 s, and once the Pi is
 // learned from its hello, also unicast "hello unicast from <chip> N"
 // to the Pi. One sketch for ESP32, ESP32-C3, ESP32-S3 and ESP32-C6
-// (Arduino core 3.x). Station mode, fixed channel 1.
+// (Arduino core 3.x / 4.x). Station mode, fixed channel 1.
 
 #include <espNowNode.h>
 
