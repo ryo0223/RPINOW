@@ -93,8 +93,8 @@ def buildActionFrame(src_mac, dst_mac, payload, seq=0,
                          % (len(payload), max_len))
     if random_values is None:
         random_values = os.urandom(4)
-    # v2 transmits as Action No Ack (subtype 14); v1 as Action (13)
-    frame_control = bytes([0xE0 if version == 2 else 0xD0, 0x00])
+    # both v1 and v2 transmit as Action (subtype 13); ESP-IDF v2 uses 0xD0
+    frame_control = bytes([0xD0, 0x00])
     duration = b"\x00\x00"
     seq_ctrl = struct.pack("<H", (seq & 0xFFF) << 4)
     header = frame_control + duration + dst_mac + src_mac + BROADCAST + seq_ctrl
@@ -923,7 +923,7 @@ def selftest():
     p_v2 = parseActionFrame(f_v2)
     check("v2 short round-trip",
           p_v2 is not None and p_v2["payload"] == payload
-          and f_v2[0] == 0xE0 and f_v2[MAC_HDR_LEN + 14] == 0x02)
+          and f_v2[0] == 0xD0 and f_v2[MAC_HDR_LEN + 14] == 0x02)
     # v2: 300 bytes -> 2 elements, first has "more data" (0x12)
     big300 = bytes(range(256)) + b"x" * 44
     f300 = buildActionFrame(src, BROADCAST, big300, seq=8,
