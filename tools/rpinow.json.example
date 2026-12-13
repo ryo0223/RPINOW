@@ -1,0 +1,14 @@
+{
+  "iface": "wlan0",
+  "channel": 1,
+  "version": 1,
+  "peers": {
+    "c6": "AA:BB:CC:DD:EE:FF"
+  },
+  "dedupe_window": 1.0,
+  "stats_interval": 60.0,
+  "log_level": "INFO",
+  "log_format": "text",
+  "interval": 5.0,
+  "unmask": false
+}

@@ -1,0 +1,39 @@
+# RPINOW systemd service unit
+#
+# Install:
+#   sudo mkdir -p /etc/rpinow
+#   sudo cp tools/rpinow.json.example /etc/rpinow/rpinow.json
+#   sudo cp tools/rpinow.service /etc/systemd/system/rpinow.service
+#   # Optional (stop NetworkManager from probing p2p-dev-*):
+#   sudo cp tools/99-rpinow-unmanaged.conf /etc/NetworkManager/conf.d/
+#   sudo systemctl reload NetworkManager
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now rpinow.service
+#
+# IMPORTANT COEXISTENCE NOTE:
+# - On Pi 3A+ (BCM43455, firmware 7.45.265): DO NOT stop wpa_supplicant or
+#   NetworkManager. RPINOW reuses p2p-dev-wlan0 alongside wpa_supplicant.
+# - On Pi Zero 2 W (BCM43430/2, firmware 9.88.4.77): TX works with
+#   wpa_supplicant running, but RX drops inside firmware unless
+#   wpa_supplicant is stopped (see doc/COEXISTENCE.md).
+
+[Unit]
+Description=RPINOW ESP-NOW Pi-side Node
+After=network-online.target NetworkManager.service wpa_supplicant.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/rpinow
+Environment=PYTHONPATH=/opt/rpinow/src
+ExecStart=/usr/bin/python3 /opt/rpinow/examples/rpiNowNode.py --config /etc/rpinow/rpinow.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rpinow
+
+[Install]
+WantedBy=multi-user.target
