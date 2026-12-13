@@ -99,9 +99,7 @@ def nodeLabel(text):
 
 
 def dispMac(mac, label=None, mask=False):
-    if not mask:
-        return macStr(mac)
-    s = macStr(mac[:3]) + ":XX:XX:XX"
+    s = (macStr(mac[:3]) + ":XX:XX:XX") if mask else macStr(mac)
     if label:
         s += "(%s)" % label
     return s
@@ -991,18 +989,8 @@ class rpiNow:
 
         # Prefer the P2P-Device wdev the driver/wpa_supplicant created;
         # only create our own when none exists.
-        candidates = []
-        for (dcmd, dattrs) in g.dump(fam, CMD_GET_INTERFACE):
-            if ATTR_IFTYPE not in dattrs or ATTR_WDEV not in dattrs:
-                continue
-            itype = struct.unpack("<I", dattrs[ATTR_IFTYPE][0])[0]
-            iname = dattrs.get(ATTR_IFNAME, [b""])[0].rstrip(
-                b"\0").decode("utf-8", "replace")
-            self._diag("interface %s type %d" % (iname, itype))
-            if itype == IFTYPE_P2P_DEVICE:
-                candidates.append(
-                    (struct.unpack("<Q", dattrs[ATTR_WDEV][0])[0],
-                     dattrs[ATTR_MAC][0], iname))
+        candidates = self._collect_p2p_candidates(
+            g.dump(fam, CMD_GET_INTERFACE), wiphy)
         if not candidates:
             p2p_name = "p2p-stock0"
             err, attrs, _ = g.request(
@@ -1050,18 +1038,51 @@ class rpiNow:
                 "START_P2P_DEVICE failed: %d" % last_err)
 
         # register for ESP-NOW frames (vendor action, Espressif OUI)
-        err, _, _ = g.request(
-            fam, CMD_REGISTER_FRAME,
-            attr_u64(ATTR_WDEV, self._wdev)
-            + attr_u16(ATTR_FRAME_TYPE, ACTION_FRAME_TYPE)
-            + attr(ATTR_FRAME_MATCH,
-                   bytes([CATEGORY_VENDOR_SPECIFIC]) + ESP_NOW_OUI),
-            expect_response=False)
-        if err:
-            raise RuntimeError("REGISTER_FRAME failed: %d" % err)
+        self._register_frame()
         self._diag("ESP-NOW node on %s, v%d, ch %d (%d MHz)%s"
                    % (self.name, version, self.channel, self.freq,
                       ", encrypted" if self._crypto else ""))
+
+    def _collect_p2p_candidates(self, dump_rows, wiphy=None):
+        candidates = []
+        for (_dcmd, dattrs) in dump_rows:
+            if ATTR_IFTYPE not in dattrs or ATTR_WDEV not in dattrs:
+                continue
+            if (wiphy is not None and ATTR_WIPHY in dattrs
+                    and struct.unpack("<I", dattrs[ATTR_WIPHY][0])[0] != wiphy):
+                continue
+            wdev_id = struct.unpack("<Q", dattrs[ATTR_WDEV][0])[0]
+            itype = struct.unpack("<I", dattrs[ATTR_IFTYPE][0])[0]
+            iname = dattrs.get(ATTR_IFNAME, [b""])[0].rstrip(
+                b"\0").decode("utf-8", "replace")
+            if not iname:
+                iname = ("p2p-dev-%s" % self.iface
+                         if itype == IFTYPE_P2P_DEVICE
+                         else "wdev-0x%x" % wdev_id)
+            self._diag("interface %s type %d" % (iname, itype))
+            if itype == IFTYPE_P2P_DEVICE:
+                candidates.append((wdev_id, dattrs[ATTR_MAC][0], iname))
+        return candidates
+
+    def _register_frame(self, max_retries=5, retry_delay=0.1):
+        attrs = (
+            attr_u64(ATTR_WDEV, self._wdev)
+            + attr_u16(ATTR_FRAME_TYPE, ACTION_FRAME_TYPE)
+            + attr(ATTR_FRAME_MATCH,
+                   bytes([CATEGORY_VENDOR_SPECIFIC]) + ESP_NOW_OUI)
+        )
+        err = 0
+        for attempt in range(max_retries + 1):
+            err, _, _ = self._g.request(
+                self._fam, CMD_REGISTER_FRAME, attrs, expect_response=False)
+            if err == 0:
+                return
+            if err != -errno.EALREADY:
+                raise RuntimeError("REGISTER_FRAME failed: %d" % err)
+            if attempt < max_retries:
+                time.sleep(retry_delay)
+        self._diag("REGISTER_FRAME on %s returned -EALREADY; "
+                   "reusing existing registration" % self.name)
 
     def _resolve_ap_channel(self, attrs):
         if ATTR_WIPHY_FREQ in attrs:
@@ -1594,6 +1615,56 @@ def selftest():
     compat_items = mock_node.poll(0.0)
     check("stock poll() 2-tuple compatibility",
           compat_items == [(c6_mac, b"stock v1 msg")])
+
+    # 5. Hardware-verification fixes: unmasked peer label, P2P ifname fallback,
+    #    -EALREADY registration retry/reuse, and absent RSSI None handling
+    check("unmasked peer label",
+          dispMac(bytes.fromhex("10BDA3A0C448"), "c6", False)
+          == "10:BD:A3:A0:C4:48(c6)")
+    check("unmasked no-label MAC",
+          dispMac(bytes.fromhex("10BDA3A0C448"), None, False)
+          == "10:BD:A3:A0:C4:48")
+
+    p2p_dump = [
+        (CMD_GET_INTERFACE, {
+            ATTR_WIPHY: [struct.pack("<I", 0)],
+            ATTR_IFTYPE: [struct.pack("<I", IFTYPE_P2P_DEVICE)],
+            ATTR_WDEV: [struct.pack("<Q", 0x2)],
+            ATTR_MAC: [pi_mac],
+        }),
+        (CMD_GET_INTERFACE, {
+            ATTR_WIPHY: [struct.pack("<I", 1)],
+            ATTR_IFTYPE: [struct.pack("<I", IFTYPE_P2P_DEVICE)],
+            ATTR_WDEV: [struct.pack("<Q", 0x9)],
+            ATTR_MAC: [c6_mac],
+        }),
+    ]
+    cands = mock_node._collect_p2p_candidates(p2p_dump, wiphy=0)
+    check("P2P ifname fallback & wiphy filter",
+          cands == [(0x2, pi_mac, "p2p-dev-wlan0")])
+
+    class _RegGenl:
+        def __init__(self, errs):
+            self.errs = list(errs)
+            self.calls = 0
+
+        def request(self, fam, cmd, attrs=b"", timeout=3.0, expect_response=True):
+            self.calls += 1
+            e = self.errs.pop(0) if self.errs else 0
+            return (e, {}, [])
+
+    mock_node._g = _RegGenl([-errno.EALREADY, 0])
+    mock_node._register_frame(max_retries=2, retry_delay=0.0)
+    check("REGISTER_FRAME retries -EALREADY and succeeds", mock_node._g.calls == 2)
+
+    mock_node._g = _RegGenl([-errno.EALREADY, -errno.EALREADY])
+    mock_node._register_frame(max_retries=1, retry_delay=0.0)
+    check("REGISTER_FRAME reuses on persistent -EALREADY", mock_node._g.calls == 2)
+
+    mock_node._g = _RegGenl([-errno.EINVAL])
+    check("REGISTER_FRAME raises on non-EALREADY error",
+          _raises(lambda: mock_node._register_frame(max_retries=1, retry_delay=0.0),
+                  RuntimeError))
 
     mock_node._g = _FakeGenl([(16, 0, CMD_FRAME,
                                parse_attrs(attr(ATTR_FRAME, buildActionFrame(
