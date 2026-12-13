@@ -653,6 +653,7 @@ class rpiNow:
         self.verbose = verbose
         self._seq = 0
         self._next_roc = 0.0
+        self._roc_cookie = None
         self._created = False
         self._started_by_us = False
         self._pending_events = []
@@ -842,15 +843,30 @@ class rpiNow:
                         (item[0], 0, item[1], item[2], 0))
             if err:
                 self._diag("REMAIN_ON_CHANNEL error: %d" % err)
-                self._next_roc = now + (0.5 if err == -errno.EBUSY else 4.4)
+                self._next_roc = now + (0.5 if err == -errno.EBUSY else 4.6)
             else:
-                self._next_roc = now + 4.4
+                if ATTR_COOKIE in rattrs and len(rattrs[ATTR_COOKIE][0]) >= 8:
+                    self._roc_cookie = struct.unpack(
+                        "<Q", rattrs[ATTR_COOKIE][0][:8])[0]
+                self._next_roc = now + 4.6
         msgs = self._pending_events
         self._pending_events = []
         msgs.extend(self._g.recv_all(timeout))
         out = []
         for (mtype, mseq, cmd, mattrs, err) in msgs:
-            if mtype == NLMSG_ERROR or cmd != CMD_FRAME:
+            if mtype == NLMSG_ERROR:
+                continue
+            if cmd == CMD_CANCEL_REMAIN_ON_CHANNEL:
+                ev_cookie = None
+                if ATTR_COOKIE in mattrs and len(mattrs[ATTR_COOKIE][0]) >= 8:
+                    ev_cookie = struct.unpack(
+                        "<Q", mattrs[ATTR_COOKIE][0][:8])[0]
+                cur_cookie = getattr(self, "_roc_cookie", None)
+                if cur_cookie is None or ev_cookie is None or ev_cookie == cur_cookie:
+                    self._next_roc = 0.0
+                    self._roc_cookie = None
+                continue
+            if cmd != CMD_FRAME:
                 continue
             if ATTR_FRAME not in mattrs:
                 continue  # TX cookie reply, not a received frame
@@ -1003,6 +1019,26 @@ def selftest():
     sealed_rb = psk_a_reboot.seal(src, b"after reboot")
     check("new boot_id accepted",
           psk_b.open(src, sealed_rb) == b"after reboot")
+
+    class _FakeRocGenl:
+        def __init__(self, rx_frames):
+            self._rx = list(rx_frames)
+        def recv_all(self, timeout=0.0):
+            items = list(self._rx)
+            self._rx.clear()
+            return items
+
+    roc_node = object.__new__(rpiNow)
+    roc_node._auto_channel = False
+    roc_node._pending_events = []
+    roc_node._crypto = None
+    roc_node._roc_cookie = 0x1234
+    roc_node._next_roc = time.monotonic() + 100.0
+    roc_node._g = _FakeRocGenl([(16, 0, CMD_CANCEL_REMAIN_ON_CHANNEL,
+                                 parse_attrs(attr_u64(ATTR_COOKIE, 0x1234)), 0)])
+    roc_node.poll(0.0)
+    check("ROC expiry event resets _next_roc for immediate re-arm",
+          roc_node._next_roc == 0.0 and roc_node._roc_cookie is None)
 
     print("selftest: %d/%d passed" % (ok, total))
     return 0 if ok == total else 1
