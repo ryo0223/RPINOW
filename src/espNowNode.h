@@ -78,7 +78,13 @@ class espNowNode {
   void clearPsk();
   bool isEncrypted() const { return pskEnabled; }
 
-  // Call from loop(): adds learned Pi peer and handles channel re-sync.
+  // On-device AES-128-GCM seal/open + tamper-rejection self-test.
+  bool selfTestCrypto();
+  bool cryptoReady() const { return pskEnabled && cryptoSelfTestOk; }
+  int lastCryptoError() const { return lastCryptoStatus; }
+  uint32_t rxDroppedCount() const { return rxDropped; }
+
+  // Call from loop(): drains RX queue, adds learned Pi peer, handles re-sync.
   void loop();
 
   bool sendBroadcast(const char *msg);
@@ -91,10 +97,12 @@ class espNowNode {
   bool piKnown() const { return piPeerKnown; }
   const char *chipName() const;
 
-  // Optional user callback, called for every accepted frame.
+  // Optional user callback, called for every accepted frame (from loop()).
   void setOnReceive(recvCallback cb) { userCb = cb; }
 
  private:
+  static const uint8_t RX_QUEUE_SLOTS = 4;
+
   struct ReplayEntry {
     uint8_t mac[6];
     uint32_t bootId;
@@ -103,17 +111,27 @@ class espNowNode {
     bool used;
   };
 
+  struct RxFrame {
+    uint8_t srcMac[6];
+    uint16_t len;
+    uint8_t data[1470];
+  };
+
   static void onDataRecv(const void *info, const uint8_t *data, int len);
+  void enqueueRecv(const uint8_t *srcMac, const uint8_t *data, int len);
+  void drainRecvQueue();
   void handleRecv(const uint8_t *srcMac, const uint8_t *data, int len);
   bool sendRaw(const uint8_t *dstMac, const uint8_t *data, size_t len);
   uint8_t scanApChannel(const char *ssid);
   bool scanChannelsForPi(uint16_t dwellMs);
   void lockCrypto();
   void unlockCrypto();
+  bool importPsaKeyLocked();
+  void destroyPsaKeyLocked();
   bool sealPayload(const uint8_t *pt, size_t ptLen,
                    uint8_t *out, size_t *outLen);
   bool openPayload(const uint8_t *srcMac, const uint8_t *in, size_t inLen,
-                   uint8_t *ptOut, size_t *ptLen);
+                   uint8_t *ptOut, size_t ptOutSize, size_t *ptLen);
   bool checkAndRecordReplay(const uint8_t *srcMac, uint32_t bootId,
                             uint32_t ctr);
 
@@ -124,6 +142,8 @@ class espNowNode {
   bool piPeerKnown;
   bool piPeerPending;
   bool pskEnabled;
+  bool cryptoSelfTestOk;
+  int lastCryptoStatus;
   uint8_t psk[16];
   uint32_t bootId;
   uint32_t txCounter;
@@ -134,6 +154,11 @@ class espNowNode {
   uint32_t rescanTimeoutMs;
   unsigned long lastPiHeardMs;
   ReplayEntry replayTable[8];
+  volatile uint8_t rxHead;
+  volatile uint8_t rxTail;
+  volatile uint32_t rxDropped;
+  RxFrame rxQueue[RX_QUEUE_SLOTS];
+  uint8_t rxWorkBuf[1470];
   uint8_t rxPtBuf[1470];
   uint8_t txSealBuf[1470];
   SemaphoreHandle_t cryptoMutex;
