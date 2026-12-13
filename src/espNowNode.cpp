@@ -88,17 +88,36 @@ static const char *shortLabel(const char *name) {
 }
 
 static void printMacMasked(const uint8_t *mac, const char *label) {
-  Serial.printf("%02X:%02X:%02X:XX:XX:XX(%s)",
-                mac[0], mac[1], mac[2], label);
+  if (label != NULL && label[0] != '\0') {
+    Serial.printf("%02X:%02X:%02X:XX:XX:XX(%s)",
+                  mac[0], mac[1], mac[2], label);
+  } else {
+    Serial.printf("%02X:%02X:%02X:XX:XX:XX",
+                  mac[0], mac[1], mac[2]);
+  }
 }
 
 static void printMacForLog(const uint8_t *mac, const char *label) {
 #if ESPNOW_MASK_MAC
   printMacMasked(mac, label);
 #else
-  (void)label;
   printMac(mac);
+  if (label != NULL && label[0] != '\0') {
+    Serial.printf("(%s)", label);
+  }
 #endif
+}
+
+static bool isPiName(const char *name) {
+  return (name[0] == 'p' || name[0] == 'P') &&
+         (name[1] == 'i' || name[1] == 'I') &&
+         name[2] == '\0';
+}
+
+static bool isEspNodeName(const char *name) {
+  return (name[0] == 'E' || name[0] == 'e') &&
+         (name[1] == 'S' || name[1] == 's') &&
+         (name[2] == 'P' || name[2] == 'p');
 }
 
 static void writeBE32(uint8_t *dst, uint32_t v) {
@@ -846,25 +865,39 @@ void espNowNode::handleRecv(const uint8_t *srcMac,
     msgLen = (int)ptLen;
   }
 
-  Serial.print("RX from ");
   char name[24];
   payloadName(msgData, msgLen, name, sizeof(name));
-  printMacForLog(srcMac, shortLabel(name));
-  Serial.print(": ");
-  for (int i = 0; i < msgLen; i++) {
-    char c = (char)msgData[i];
-    Serial.print((c >= 0x20 && c <= 0x7E) ? c : '.');
-  }
-  Serial.println();
 
-  // Learn the Pi's MAC from its broadcast hello.
-  if (strcmp(name, "pi") == 0) {
+  // Learn the Pi's MAC:
+  // - Always from an explicit "hello from pi ..." frame (plain or encrypted).
+  // - In encrypted mode, also from any PSK-authenticated frame whose payload
+  //   is not another ESP node's "hello from ESP..." broadcast (e.g. custom
+  //   host payloads such as "hello enc 1").
+  bool isPiFrame = isPiName(name) ||
+                   (pskEnabled && !isEspNodeName(name) &&
+                    memcmp(srcMac, staMac, 6) != 0);
+  if (isPiFrame) {
     lastPiHeardMs = millis();
     if (!piPeerKnown || memcmp(piMac, srcMac, 6) != 0) {
       memcpy(pendingPiMac, srcMac, 6);
       piPeerPending = true;
     }
   }
+
+  const char *label = shortLabel(name);
+  if (label[0] == '\0' &&
+      (isPiFrame || (piPeerKnown && memcmp(piMac, srcMac, 6) == 0))) {
+    label = "pi";
+  }
+
+  Serial.print("RX from ");
+  printMacForLog(srcMac, label);
+  Serial.print(": ");
+  for (int i = 0; i < msgLen; i++) {
+    char c = (char)msgData[i];
+    Serial.print((c >= 0x20 && c <= 0x7E) ? c : '.');
+  }
+  Serial.println();
 
   if (userCb != NULL) {
     userCb(srcMac, msgData, msgLen);
